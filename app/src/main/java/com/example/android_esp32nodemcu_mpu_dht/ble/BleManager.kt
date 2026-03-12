@@ -18,9 +18,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.util.Log
 import com.example.android_esp32nodemcu_mpu_dht.data.BleDiscoveredDevice
 import com.example.android_esp32nodemcu_mpu_dht.data.displayName
 import com.example.android_esp32nodemcu_mpu_dht.data.parseBleFrame
+import com.example.android_esp32nodemcu_mpu_dht.data.parseBleFrames
 import java.util.UUID
 
 @SuppressLint("MissingPermission")
@@ -31,8 +33,14 @@ class BleManager(context: Context) {
         fun onScanStateChanged(isScanning: Boolean)
         fun onDevicesUpdated(devices: List<BleDiscoveredDevice>)
         fun onConnectionStateChanged(state: BleConnectionState, device: BleDiscoveredDevice?)
-        fun onFrameReceived(device: BleDiscoveredDevice?, rawPayload: String, frame: com.example.android_esp32nodemcu_mpu_dht.data.SensorFrame)
+        fun onFrameReceived(
+            device: BleDiscoveredDevice?,
+            rawPayload: String,
+            frame: com.example.android_esp32nodemcu_mpu_dht.data.SensorFrame,
+            source: String,
+        )
         fun onError(message: String)
+        fun onDebugEvent(message: String)
     }
 
     private val appContext = context.applicationContext
@@ -48,7 +56,12 @@ class BleManager(context: Context) {
     private var connectedDevice: BleDiscoveredDevice? = null
     private var txReadCharacteristic: BluetoothGattCharacteristic? = null
     private var isWaitingForServices = false
+    private var hasStartedServiceDiscovery = false
+    private var serviceDiscoveryAttempts = 0
+    private var isMtuPending = false
     private var isScanning = false
+    private var hasIncomingNotify = false
+    private var lastFrameParseErrorAtMs = 0L
 
     private val stopScanRunnable = Runnable { stopScanInternal(notifyIdle = true) }
     private val connectTimeoutRunnable = Runnable {
@@ -57,14 +70,17 @@ class BleManager(context: Context) {
             closeGatt(notify = true)
         }
     }
+    private val delayedDiscoverServicesRunnable = Runnable {
+        val gatt = bluetoothGatt ?: return@Runnable
+        if (!isWaitingForServices) return@Runnable
+        // Fired only if onMtuChanged never arrived (fallback)
+        isMtuPending = false
+        startServiceDiscovery(gatt, reason = "fallback-mtu-timeout")
+    }
     private val serviceRetryRunnable = Runnable {
         val gatt = bluetoothGatt ?: return@Runnable
         if (!isWaitingForServices) return@Runnable
-        val started = runCatching { gatt.discoverServices() }.getOrDefault(false)
-        if (!started) {
-            listener?.onError("Relance découverte services BLE impossible.")
-            closeGatt(notify = true)
-        }
+        startServiceDiscovery(gatt, reason = "relance")
     }
     private val readFallbackRunnable = object : Runnable {
         override fun run() {
@@ -133,6 +149,7 @@ class BleManager(context: Context) {
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
 
+        emitDebug("Démarrage du scan BLE filtré sur le service ESP32")
         bleScanner.startScan(filters, settings, scanCallback)
         isScanning = true
         listener?.onScanStateChanged(true)
@@ -161,7 +178,9 @@ class BleManager(context: Context) {
             return
         }
 
+        emitDebug("Connexion GATT vers ${device.displayName} (${device.address})")
         connectedDevice = device
+        hasIncomingNotify = false
         isWaitingForServices = true
         listener?.onConnectionStateChanged(BleConnectionState.Connecting, device)
         bluetoothGatt = bluetoothDevice.connectGatt(
@@ -203,16 +222,27 @@ class BleManager(context: Context) {
 
     private fun closeGatt(notify: Boolean = false) {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
+        mainHandler.removeCallbacks(delayedDiscoverServicesRunnable)
         mainHandler.removeCallbacks(serviceRetryRunnable)
         isWaitingForServices = false
+        hasStartedServiceDiscovery = false
+        serviceDiscoveryAttempts = 0
+        isMtuPending = false
         stopTxReadFallback()
+        bluetoothGatt?.let(::refreshDeviceCache)
         bluetoothGatt?.close()
         bluetoothGatt = null
         val previousDevice = connectedDevice
         connectedDevice = null
         if (notify) {
+            emitDebug("GATT fermé pour ${previousDevice?.displayName ?: "système inconnu"}")
             listener?.onConnectionStateChanged(BleConnectionState.Disconnected, previousDevice)
         }
+    }
+
+    private fun emitDebug(message: String) {
+        Log.i(TAG, message)
+        listener?.onDebugEvent(message)
     }
 
     private fun sortedDevices(): List<BleDiscoveredDevice> =
@@ -243,36 +273,108 @@ class BleManager(context: Context) {
 
     private fun enableNotifications(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
         txReadCharacteristic = characteristic
+        val properties = characteristic.properties
+        val supportsNotify = (properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+        val supportsIndicate = (properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+        val supportsRead = (properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0
+
+        Log.i(TAG, "TX properties notify=$supportsNotify indicate=$supportsIndicate read=$supportsRead")
+        emitDebug("TX trouvée : notify=$supportsNotify, indicate=$supportsIndicate, read=$supportsRead")
+
         if (!gatt.setCharacteristicNotification(characteristic, true)) {
             listener?.onError("Impossible d'activer les notifications BLE.")
-            startTxReadFallback()
+            if (supportsRead) {
+                requestCharacteristicReadNow(gatt, characteristic, reason = "notification-indisponible")
+                startTxReadFallback()
+            }
             return
         }
 
         val descriptor = characteristic.getDescriptor(CCCD_UUID)
         if (descriptor == null) {
             listener?.onConnectionStateChanged(BleConnectionState.Connected, connectedDevice)
-            startTxReadFallback()
+            if (supportsRead) {
+                requestCharacteristicReadNow(gatt, characteristic, reason = "cccd-absent")
+                startTxReadFallback()
+            }
+            return
+        }
+
+        val cccdValue = when {
+            supportsNotify -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            supportsIndicate -> BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            else -> null
+        }
+        if (cccdValue == null) {
+            listener?.onError("TX sans support notify/indicate.")
+            if (supportsRead) {
+                requestCharacteristicReadNow(gatt, characteristic, reason = "notify-indisponible")
+                startTxReadFallback()
+            }
             return
         }
 
         val success = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothStatus.SUCCESS
+            gatt.writeDescriptor(descriptor, cccdValue) == BluetoothStatus.SUCCESS
         } else {
-            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            descriptor.value = cccdValue
             gatt.writeDescriptor(descriptor)
         }
 
         if (!success) {
             listener?.onError("Échec d'abonnement aux notifications du capteur.")
-            startTxReadFallback()
+            if (supportsRead) {
+                requestCharacteristicReadNow(gatt, characteristic, reason = "abonnement-echec")
+                startTxReadFallback()
+            }
             return
         }
 
         // Some Android stacks delay or skip descriptor callbacks; mark as connected once
         // notification setup is successfully started to avoid UI stuck on Connecting.
+        emitDebug("Abonnement CCCD lancé sur la TX")
         listener?.onConnectionStateChanged(BleConnectionState.Connected, connectedDevice)
-        startTxReadFallback()
+        if (supportsRead) {
+            startTxReadFallback()
+        }
+    }
+
+    private fun startServiceDiscovery(gatt: BluetoothGatt, reason: String) {
+        if (bluetoothGatt != gatt || !isWaitingForServices) return
+        if (hasStartedServiceDiscovery && reason != "relance") return
+
+        hasStartedServiceDiscovery = true
+        serviceDiscoveryAttempts += 1
+        Log.i(
+            TAG,
+            "discoverServices attempt=$serviceDiscoveryAttempts reason=$reason address=${gatt.device.address}",
+        )
+        emitDebug("Découverte services GATT tentative $serviceDiscoveryAttempts ($reason)")
+
+        val started = runCatching { gatt.discoverServices() }.getOrDefault(false)
+        if (!started) {
+            hasStartedServiceDiscovery = false
+            if (serviceDiscoveryAttempts < MAX_SERVICE_DISCOVERY_ATTEMPTS) {
+                mainHandler.postDelayed(serviceRetryRunnable, SERVICE_RETRY_DELAY_MS)
+            } else {
+                listener?.onError("Relance découverte services BLE impossible.")
+                closeGatt(notify = true)
+            }
+        }
+    }
+
+    private fun requestCharacteristicReadNow(
+        gatt: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        reason: String,
+    ) {
+        val supportsRead =
+            (characteristic.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0
+        if (!supportsRead) return
+
+        val started = runCatching { gatt.readCharacteristic(characteristic) }.getOrDefault(false)
+        Log.i(TAG, "readCharacteristic reason=$reason started=$started address=${gatt.device.address}")
+        emitDebug("Lecture TX demandée ($reason) : ${if (started) "ok" else "échec"}")
     }
 
     private fun startTxReadFallback() {
@@ -285,29 +387,61 @@ class BleManager(context: Context) {
         txReadCharacteristic = null
     }
 
+    private fun refreshDeviceCache(gatt: BluetoothGatt) {
+        val refreshed = runCatching {
+            val refreshMethod = gatt.javaClass.getMethod("refresh")
+            (refreshMethod.invoke(gatt) as? Boolean) == true
+        }.getOrDefault(false)
+        Log.i(TAG, "refreshDeviceCache refreshed=$refreshed address=${gatt.device.address}")
+    }
+
+    private fun logDiscoveredServices(gatt: BluetoothGatt) {
+        val servicesSummary = gatt.services.joinToString(separator = " | ") { service ->
+            val characteristicSummary = service.characteristics.joinToString(separator = ",") { characteristic ->
+                characteristic.uuid.toString()
+            }
+            "${service.uuid} -> [$characteristicSummary]"
+        }
+        Log.i(TAG, "Services GATT ${gatt.device.address}: $servicesSummary")
+        emitDebug("Services découverts : ${if (servicesSummary.isBlank()) "aucun" else servicesSummary}")
+    }
+
     private fun currentDeviceFor(address: String?): BleDiscoveredDevice? {
         if (address == null) return connectedDevice
         return discoveredDevices[address]
             ?: connectedDevice?.takeIf { it.address == address }
     }
 
-    private fun handleIncomingValue(gatt: BluetoothGatt, value: ByteArray) {
+    private fun handleIncomingValue(gatt: BluetoothGatt, value: ByteArray, source: String) {
         val payload = value
             .toString(Charsets.UTF_8)
             .replace("\u0000", "")
             .trim()
         if (payload.isBlank()) return
 
-        val frame = parseBleFrame(payload) ?: run {
-            listener?.onError("Trame BLE ignorée : $payload")
+        val frames = parseBleFrames(payload)
+        if (frames.isEmpty()) {
+            val now = System.currentTimeMillis()
+            if (now - lastFrameParseErrorAtMs > PARSE_ERROR_THROTTLE_MS) {
+                lastFrameParseErrorAtMs = now
+                listener?.onError("Trame BLE ignorée : $payload")
+            }
             return
         }
 
-        listener?.onFrameReceived(
-            device = currentDeviceFor(gatt.device.address),
-            rawPayload = payload,
-            frame = frame,
-        )
+        if (source == FRAME_SOURCE_NOTIFY) {
+            hasIncomingNotify = true
+            stopTxReadFallback()
+        }
+
+        frames.forEach { frame ->
+            listener?.onFrameReceived(
+                device = currentDeviceFor(gatt.device.address),
+                rawPayload = payload,
+                frame = frame,
+                source = source,
+            )
+        }
     }
 
     private val scanCallback = object : ScanCallback() {
@@ -329,6 +463,7 @@ class BleManager(context: Context) {
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             val device = currentDeviceFor(gatt.device.address)
+            Log.i(TAG, "onConnectionStateChange status=$status newState=$newState address=${gatt.device.address}")
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 listener?.onError("Connexion BLE interrompue (code $status).")
                 gatt.close()
@@ -340,20 +475,41 @@ class BleManager(context: Context) {
 
             when (newState) {
                 BluetoothGatt.STATE_CONNECTED -> {
+                    emitDebug("Connecté au serveur GATT ${device?.displayName ?: gatt.device.address}")
                     connectedDevice = device
+                    hasIncomingNotify = false
+                    isWaitingForServices = true
+                    hasStartedServiceDiscovery = false
+                    serviceDiscoveryAttempts = 0
+                    isMtuPending = false
                     listener?.onConnectionStateChanged(BleConnectionState.Connecting, device)
-                    runCatching { gatt.requestMtu(DESIRED_MTU) }
-                    val started = runCatching { gatt.discoverServices() }.getOrDefault(false)
-                    if (!started) {
-                        mainHandler.postDelayed(serviceRetryRunnable, SERVICE_RETRY_DELAY_MS)
+                    runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+                    val mtuRequested = runCatching { gatt.requestMtu(DESIRED_MTU) }.getOrDefault(false)
+                    Log.i(TAG, "MTU demandé=$mtuRequested address=${gatt.device.address}")
+                    emitDebug("Demande MTU ${DESIRED_MTU} : ${if (mtuRequested) "envoyée, attente callback" else "non envoyée"}")
+                    mainHandler.removeCallbacks(delayedDiscoverServicesRunnable)
+                    if (mtuRequested) {
+                        // La découverte démarrera dans onMtuChanged.
+                        // Ce runnable est un filet de sécurité si onMtuChanged ne revient jamais.
+                        isMtuPending = true
+                        mainHandler.postDelayed(delayedDiscoverServicesRunnable, MTU_TIMEOUT_MS)
+                    } else {
+                        // Impossible de demander MTU : lancer la découverte directement.
+                        mainHandler.postDelayed(delayedDiscoverServicesRunnable, POST_CONNECT_DISCOVERY_DELAY_MS)
                     }
                 }
 
                 BluetoothGatt.STATE_DISCONNECTED -> {
+                    emitDebug("Déconnecté du serveur GATT ${device?.displayName ?: gatt.device.address}")
                     mainHandler.removeCallbacks(connectTimeoutRunnable)
+                    mainHandler.removeCallbacks(delayedDiscoverServicesRunnable)
                     mainHandler.removeCallbacks(serviceRetryRunnable)
                     isWaitingForServices = false
+                    hasStartedServiceDiscovery = false
+                    serviceDiscoveryAttempts = 0
+                    isMtuPending = false
                     stopTxReadFallback()
+                    refreshDeviceCache(gatt)
                     gatt.close()
                     bluetoothGatt = null
                     connectedDevice = null
@@ -362,10 +518,26 @@ class BleManager(context: Context) {
             }
         }
 
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            Log.i(TAG, "onMtuChanged status=$status mtu=$mtu address=${gatt.device.address}")
+            emitDebug("Retour MTU : status=$status, mtu=$mtu → lancement découverte services")
+            isMtuPending = false
+            // Annuler le timer de secours car le callback est arrivé
+            mainHandler.removeCallbacks(delayedDiscoverServicesRunnable)
+            // Lancer la découverte même si MTU a échoué (le peer peut avoir ignoré la demande)
+            if (!isWaitingForServices || hasStartedServiceDiscovery) return
+            startServiceDiscovery(gatt, reason = "apres-mtu")
+        }
+
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            Log.i(TAG, "onServicesDiscovered status=$status address=${gatt.device.address}")
+            emitDebug("Callback services découverts : status=$status")
             mainHandler.removeCallbacks(connectTimeoutRunnable)
+            mainHandler.removeCallbacks(delayedDiscoverServicesRunnable)
             mainHandler.removeCallbacks(serviceRetryRunnable)
             isWaitingForServices = false
+            hasStartedServiceDiscovery = false
+            logDiscoveredServices(gatt)
 
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 listener?.onError("Découverte des services BLE impossible (code $status).")
@@ -396,9 +568,15 @@ class BleManager(context: Context) {
             status: Int,
         ) {
             if (descriptor.uuid != CCCD_UUID) return
+            Log.i(TAG, "onDescriptorWrite status=$status uuid=${descriptor.uuid}")
+            emitDebug("Écriture CCCD : status=$status")
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                listener?.onConnectionStateChanged(BleConnectionState.Connected, currentDeviceFor(gatt.device.address))
+                val currentDevice = currentDeviceFor(gatt.device.address)
+                listener?.onConnectionStateChanged(BleConnectionState.Connected, currentDevice)
+                txReadCharacteristic?.let { characteristic ->
+                    requestCharacteristicReadNow(gatt, characteristic, reason = "cccd-confirme")
+                }
             } else {
                 listener?.onError("CCCD non confirmé (code $status).")
             }
@@ -411,7 +589,7 @@ class BleManager(context: Context) {
         ) {
             if (status != BluetoothGatt.GATT_SUCCESS) return
             if (characteristic.uuid != CHAR_TX_UUID) return
-            handleIncomingValue(gatt, characteristic.value ?: return)
+            handleIncomingValue(gatt, characteristic.value ?: return, FRAME_SOURCE_READ)
         }
 
         override fun onCharacteristicRead(
@@ -422,14 +600,14 @@ class BleManager(context: Context) {
         ) {
             if (status != BluetoothGatt.GATT_SUCCESS) return
             if (characteristic.uuid != CHAR_TX_UUID) return
-            handleIncomingValue(gatt, value)
+            handleIncomingValue(gatt, value, FRAME_SOURCE_READ)
         }
 
         override fun onCharacteristicChanged(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
-            handleIncomingValue(gatt, characteristic.value ?: return)
+            handleIncomingValue(gatt, characteristic.value ?: return, FRAME_SOURCE_NOTIFY)
         }
 
         override fun onCharacteristicChanged(
@@ -437,7 +615,7 @@ class BleManager(context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            handleIncomingValue(gatt, value)
+            handleIncomingValue(gatt, value, FRAME_SOURCE_NOTIFY)
         }
     }
 
@@ -446,13 +624,20 @@ class BleManager(context: Context) {
     }
 
     companion object {
+        private const val TAG = "BleManager"
         private const val DEVICE_NAME_PREFIX = "ESP32-BLE-MPU-SUM"
         private const val SCAN_DURATION_MS = 10_000L
-        private const val CONNECT_TIMEOUT_MS = 9_000L
+        private const val CONNECT_TIMEOUT_MS = 12_000L
         private const val SERVICE_RETRY_DELAY_MS = 450L
+        private const val POST_CONNECT_DISCOVERY_DELAY_MS = 400L
+        private const val MTU_TIMEOUT_MS = 3_000L  // fallback si onMtuChanged ne revient jamais
         private const val DESIRED_MTU = 247
-        private const val READ_FALLBACK_INITIAL_DELAY_MS = 600L
-        private const val READ_FALLBACK_INTERVAL_MS = 900L
+        private const val READ_FALLBACK_INITIAL_DELAY_MS = 900L
+        private const val READ_FALLBACK_INTERVAL_MS = 1_500L
+        private const val MAX_SERVICE_DISCOVERY_ATTEMPTS = 3
+        private const val PARSE_ERROR_THROTTLE_MS = 2_000L
+        private const val FRAME_SOURCE_NOTIFY = "notify"
+        private const val FRAME_SOURCE_READ = "read"
 
         private val SERVICE_UUID: UUID = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
         private val CHAR_TX_UUID: UUID = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e")

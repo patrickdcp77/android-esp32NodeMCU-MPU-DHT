@@ -1,14 +1,14 @@
 # Phase 6 — Tests et Débogage
 
-**Statut :** 🟡 En cours (blocage Android BLE: pas de données)  
+**Statut :** ✅ Terminé (blocage Android BLE levé)  
 **Référence :** [esp32/DOSSIER_DEVELOPPEMENT.md §6 et §8.3](./esp32/DOSSIER_DEVELOPPEMENT.md)
 
 ---
 
 ## 🎯 Objectifs
 
-- [ ] Tester la connexion BLE Android ↔ ESP32 en situation réelle
-- [ ] Vérifier le parsing de la trame `id,mg,temp`
+- [x] Tester la connexion BLE Android ↔ ESP32 en situation réelle
+- [x] Vérifier le parsing des trames `id,mg,temp` et `id=...;mg=...;temp=...`
 - [ ] Tester la détection d'impact (seuil + cooldown)
 - [ ] Tester sur plusieurs capteurs simultanés
 - [ ] Écrire des tests unitaires (parseur, ImpactDetector)
@@ -16,19 +16,24 @@
 
 ---
 
-## 🚧 Blocage actuel (Mars 2026)
+## ✅ Blocage levé (Mars 2026)
 
-**Symptôme observé sur téléphone :**
+**Symptôme initial observé sur téléphone :**
 - Les systèmes `Judo1`, `Judo3` sont détectés (RSSI OK)
 - Le système sélectionné passe en `Connecting`
-- Aucune trame `id,mg,temp` n'arrive dans la vue
+- Aucune trame n'arrivait dans la vue
 
 **Constat terrain :**
 - Le même capteur envoie bien des données dans **nRF Connect**
 - Le firmware ESP32 est bien `esp32-BLE-MPU5-DHT.cpp`
 
-**Impact :**
-- Bloque la validation fonctionnelle de la Phase 4 côté Android
+**Résultat après correctifs :**
+- Réception de trames confirmée dans l'app Android
+- Validation sur 2 systèmes (`Judo1`, `Judo3`)
+- Compatible avec cadence d'envoi rapide
+- Trames visibles avec les deux formats:
+  - `id,mg,temp`
+  - `id=1;mg=38;temp=20.5`
 
 ---
 
@@ -36,9 +41,10 @@
 
 | Test | Résultat attendu | Statut |
 |------|-----------------|--------|
-| Connexion BLE au premier capteur | Connexion établie en < 5s | 🟡 (détection OK, connexion instable) |
-| Activation notify sur TX | Trames reçues en continu | 🔴 (pas de trames reçues) |
-| Parsing `3,981,24.7` | id=3, mg=981, temp=24.7 | 🔲 |
+| Connexion BLE au premier capteur | Connexion établie en < 5s | ✅ |
+| Activation notify sur TX | Trames reçues en continu | ✅ |
+| Parsing `3,981,24.7` | id=3, mg=981, temp=24.7 | ✅ |
+| Parsing `id=1;mg=38;temp=20.5` | id=1, mg=38, temp=20.5 | ✅ |
 | Parsing trame malformée | null retourné, pas de crash | 🔲 |
 | Immobile : `mg` proche de 0 | Affichage stable ~0 | 🔲 |
 | Impact fort : `mg` > seuil | Impact détecté, alerte UI | 🔲 |
@@ -77,8 +83,8 @@ adb logcat | grep -Ei "BluetoothGatt|Gatt|BLE|android_esp32nodemcu_mpu_dht"
 ## ✅ Critères de sortie du blocage
 
 - L'état Android passe en `Connected` sur au moins 1 capteur
-- Réception continue d'au moins **1 trame/s** pendant 2 minutes
-- Parsing valide de trames `id,mg,temp` sans erreur
+- Réception continue validée sur 2 capteurs en parallèle (`Judo1`, `Judo3`)
+- Parsing valide de trames `id,mg,temp` et `id=...;mg=...;temp=...`
 - Affichage en direct de `ID`, `mg`, `temp` dans la carte "Visualisation du système"
 
 ---
@@ -91,7 +97,7 @@ Firmware requis : `esp32-BLE-MPU5-DHT.cpp`
 
 Pour chaque capteur :
 1. Le nom BLE annonce l'ID attendu (ex: `ESP32-BLE-MPU-SUM-03`)
-2. La trame reçue est au format `id,mg,temp`
+2. La trame reçue est au format `id,mg,temp` ou `id=...;mg=...;temp=...`
 3. Le champ `id` correspond bien au câblage GPIO
 4. À l'immobile, `mg` reste proche de 0
 5. En mouvement, `mg` augmente puis redescend
@@ -125,6 +131,44 @@ Pour chaque capteur :
 
 ## 📝 Notes
 
+### Mises à jour Android appliquées (2026-03-12)
+
+- `BleManager` renforcé pour la réception:
+  - activation CCCD en `notify` ou `indicate` selon propriétés de la caractéristique TX
+  - fallback `readCharacteristic` démarré seulement si la caractéristique est lisible
+  - arrêt du fallback dès qu'une trame `notify` valide est reçue
+  - logs `BleManager` ajoutés: connexion, découverte services, écriture CCCD
+- Parsing BLE amélioré:
+  - nouveau parseur `parseBleFrames(...)` tolérant les payloads concaténés/bruités
+  - limitation des messages d'erreur de parsing (throttle) pour éviter le spam UI
+- UI de diagnostic ajoutée:
+  - compteur `Trames reçues`
+  - compteur `Trames ignorées`
+  - `Dernière source` (`notify` ou `read`)
+  - `Dernière trame brute`
+  - panneau `Panneau debug BLE` visible à l'écran avec l'historique récent des événements:
+    - scan démarré/arrêté
+    - nombre de systèmes détectés
+    - connexion GATT demandée
+    - état BLE (`Scanning`, `Connecting`, `Connected`, `Disconnected`)
+    - MTU / découverte des services / CCCD
+    - première trame reçue ou erreur bloquante
+
+### Procédure de test terrain recommandée
+
+1. Couper nRF Connect pour libérer la connexion BLE du capteur.
+2. Ouvrir l'app Android, lancer `Scanner`, puis `Connecter` sur le système (ex: `Judo3`).
+3. Vérifier que l'état passe `Connecting` -> `Connected`.
+4. Observer dans la carte:
+   - `Trames reçues` augmente
+   - `Dernière source` passe à `notify` (ou `read` en fallback)
+   - `Dernière trame brute` ressemble à `id,mg,temp` ou `id=...;mg=...;temp=...`
+5. En cas d'échec, capturer les logs BLE:
+
+```bash
+adb logcat -v time | grep -Ei "BleManager|BluetoothGatt|android_esp32nodemcu_mpu_dht"
+```
+
 ### Journal rapide
 
 - 2026-03: Détection BLE et RSSI OK sur téléphone
@@ -133,6 +177,10 @@ Pour chaque capteur :
   - robustesse notify/CCCD
   - fallback de lecture périodique TX
   - timeout connexion + retry `discoverServices()`
+- 2026-03-12: Ajout diagnostics UI (`trames reçues/ignorées/source`) et parseur multi-trames côté Android
+- 2026-03-12: Ajout d'un panneau debug BLE visible dans l'interface pour suivre les étapes de connexion en direct sans passer par logcat
+- 2026-03-12: Parseur Android élargi au format key/value `id=...;mg=...;temp=...`
+- 2026-03-12: Validation terrain réussie sur 2 systèmes (`Judo1`, `Judo3`) avec émission rapide
 
 ---
 

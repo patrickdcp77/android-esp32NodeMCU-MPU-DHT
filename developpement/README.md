@@ -9,7 +9,7 @@ Ce dossier regroupe toutes les notes, phases et décisions prises au cours du d�
 Développer une application Android qui communique avec un **ESP32 NodeMCU-32S** via **BLE** pour :
 - Lire les données du capteur **MPU6050** (accéléromètre — mesure d'impacts type chute de judo)
 - Lire les données du capteur **DHT22** (température)
-- Recevoir une trame compacte `id,mg,temp` en temps réel
+- Recevoir les trames en temps réel (`id,mg,temp` et `id=...;mg=...;temp=...`)
 - Gérer jusqu'à **10 capteurs simultanés** identifiés par GPIO hardware (straps vers GND)
 - Porter la **logique de calibration et de détection d'impact** côté Android (pas côté ESP32)
 
@@ -24,17 +24,19 @@ Développer une application Android qui communique avec un **ESP32 NodeMCU-32S**
 | 3 | Communication BLE | ✅ Fait côté ESP32 / 🟡 Base Android mono-capteur faite | [phase3.md](./phase3.md) |
 | 4 | Réception et affichage des données | 🟡 Visualisation mono-capteur faite | [phase4.md](./phase4.md) |
 | 5 | Interface utilisateur (UI/UX) | 🔲 À faire | [phase5.md](./phase5.md) |
-| 6 | Tests et débogage | 🔲 À faire | [phase6.md](./phase6.md) |
-| 7 | Optimisation et finalisation | 🔲 À faire | [phase7.md](./phase7.md) |
+| 6 | Tests et débogage | ✅ Blocage levé | [phase6.md](./phase6.md) |
+| 7 | Optimisation et finalisation | 🟡 En cours | [phase7.md](./phase7.md) |
 
 ---
 
 ## ⚠️ État actuel
 
-- Blocage en cours côté Android BLE: **pas de données reçues** dans l'app
-- Détection capteurs OK (scan + RSSI)
-- Réception OK dans nRF Connect
-- Debug détaillé et plan d'action: [phase6.md](./phase6.md)
+- Blocage BLE Android levé: trames visibles dans l'app
+- Validation OK sur **2 systèmes** (`Judo1` et `Judo3`) en réception rapide
+- Parsing Android compatible avec les deux formats ESP32:
+  - `id,mg,temp`
+  - `id=...;mg=...;temp=...`
+- Détails de validation et traces: [phase6.md](./phase6.md)
 
 ---
 
@@ -52,7 +54,7 @@ Développer une application Android qui communique avec un **ESP32 NodeMCU-32S**
 - **Capteurs :** MPU6050 (I2C), DHT22 (GPIO)
 - **Communication :** BLE — profil UART-like (Nordic UART Service)
 - **Firmware actuel :** `esp32-BLE-MPU5-DHT.cpp`
-- **Format trame :** `id,mg,temp` (ex: `3,981,24.7`)
+- **Formats trame supportés :** `id,mg,temp` (ex: `3,981,24.7`) et `id=...;mg=...;temp=...` (ex: `id=1;mg=38;temp=20.5`)
 - **Brochage confirmé :** MPU `SDA=21`, `SCL=22` ; DHT22 `DATA=4` ; IDs `25/26/32/33`
 - **Caractéristique réellement exposée :** TX notify `6e400003-b5a3-f393-e0a9-e50e24dcca9e`
 

@@ -124,3 +124,38 @@ Ce fichier retrace les choix techniques importants pris au cours du projet.
 - Debug uniquement côté firmware ESP32 (insuffisant car nRF Connect valide déjà l'émission)
 - Suppression du notify pour ne garder que le read (moins efficace en régime nominal)
 
+---
+
+## [Mars 2026] — Stabilisation de la découverte des services GATT côté Android
+
+**Décision :** retarder légèrement `discoverServices()` après la connexion BLE, journaliser les services réellement exposés, demander une lecture initiale de TX après abonnement CCCD, et rafraîchir le cache GATT à la fermeture.
+
+**Raison :** sur téléphone, les ESP32 étaient bien détectés au scan, mais l'application restait sans trame avec un timeout `services non découverts`, alors que **nRF Connect** lisait correctement les données. Le séquencement `connexion → MTU → discoverServices immédiat` était trop fragile selon la pile Bluetooth Android du terminal.
+
+**Effets attendus :**
+- meilleure compatibilité avec les téléphones qui retardent la disponibilité GATT juste après `STATE_CONNECTED`
+- diagnostic plus clair des UUID effectivement découverts
+- première trame visible plus vite grâce à une lecture immédiate si la TX supporte `READ`
+
+**Alternatives écartées :**
+- augmenter seulement le timeout global sans changer l'ordre des opérations
+- supposer un défaut firmware alors que la validation par nRF Connect montrait que l'ESP32 émettait bien
+
+---
+
+## [Mars 2026] — Compatibilité dual-format des trames BLE côté Android
+
+**Décision :** le parseur Android accepte désormais deux formats entrants:
+- `id,mg,temp`
+- `id=...;mg=...;temp=...`
+
+**Raison :** le firmware ESP32 et les outils terrain (nRF Connect) exposent des trames key/value (`id=1;mg=38;temp=20.5`) selon les variantes, alors que l'app Android attendait initialement surtout le CSV compact. Cette compatibilité évite une perte de données sans imposer un reflash firmware.
+
+**Validation terrain :**
+- réception confirmée sur **2 systèmes** (`Judo1`, `Judo3`)
+- fonctionnement confirmé avec envoi rapide des trames
+
+**Alternatives écartées :**
+- imposer un seul format côté firmware (plus fragile en phase d'intégration)
+- maintenir uniquement `id,mg,temp` côté Android (provoquait des trames ignorées)
+

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -35,6 +36,7 @@ import com.example.android_esp32nodemcu_mpu_dht.data.shortAddress
 import com.example.android_esp32nodemcu_mpu_dht.data.technicalName
 import com.example.android_esp32nodemcu_mpu_dht.data.temperatureDisplay
 import com.example.android_esp32nodemcu_mpu_dht.ui.theme.Androidesp32NodeMCUMPUDHTTheme
+import com.example.android_esp32nodemcu_mpu_dht.viewmodel.DebugEvent
 import com.example.android_esp32nodemcu_mpu_dht.viewmodel.MainUiState
 
 private val ScreenPadding = 10.dp
@@ -101,7 +103,12 @@ fun BleDashboardScreen(
             connectionState = uiState.connectionState,
             latestFrame = uiState.latestFrame,
             rawPayload = uiState.rawPayload,
+            framesReceivedCount = uiState.framesReceivedCount,
+            framesDroppedCount = uiState.framesDroppedCount,
+            lastCallbackSource = uiState.lastCallbackSource,
         )
+
+        DebugPanelCard(debugEvents = uiState.debugEvents)
     }
 }
 
@@ -284,6 +291,9 @@ private fun SensorVisualizationCard(
     connectionState: BleConnectionState,
     latestFrame: SensorFrame?,
     rawPayload: String,
+    framesReceivedCount: Int,
+    framesDroppedCount: Int,
+    lastCallbackSource: String,
 ) {
     Card {
         Column(
@@ -300,10 +310,14 @@ private fun SensorVisualizationCard(
                 StatusLine("Adresse courte", selectedDevice.shortAddress)
             }
             StatusLine("État de connexion", connectionState.name)
+            StatusLine("Trames reçues", framesReceivedCount.toString())
+            StatusLine("Trames ignorées", framesDroppedCount.toString())
+            StatusLine("Dernière source", lastCallbackSource)
+            StatusLine("Dernière trame brute", rawPayload.ifBlank { "—" })
 
             if (latestFrame == null) {
                 Text(
-                    "En attente de données `id,mg,temp` depuis le système BLE sélectionné.",
+                    "En attente de données `id,mg,temp` ou `id=..;mg=..;temp=..` depuis le système BLE sélectionné.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             } else {
@@ -317,7 +331,49 @@ private fun SensorVisualizationCard(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 StatusLine("Température corporelle", latestFrame.temperatureDisplay())
-                StatusLine("Dernière trame brute", rawPayload.ifBlank { "—" })
+            }
+        }
+    }
+}
+
+@Composable
+private fun DebugPanelCard(debugEvents: List<DebugEvent>) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(CardPadding),
+            verticalArrangement = Arrangement.spacedBy(ItemSpacing),
+        ) {
+            Text("Panneau debug BLE", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                "Historique récent des événements BLE pour comprendre où la connexion bloque.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+
+            if (debugEvents.isEmpty()) {
+                Text(
+                    "Aucun événement debug pour l'instant. Lance un scan puis une connexion.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    debugEvents.forEachIndexed { index, event ->
+                        Text(
+                            text = "[${event.timeLabel}] ${event.message}",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        if (index != debugEvents.lastIndex) {
+                            HorizontalDivider()
+                        }
+                    }
+                }
             }
         }
     }
@@ -359,6 +415,14 @@ private fun BleDashboardScreenPreview() {
                     bodyTemperatureCelsius = 36.7f,
                 ),
                 rawPayload = "3,981,36.7",
+                framesReceivedCount = 42,
+                framesDroppedCount = 1,
+                lastCallbackSource = "notify",
+                debugEvents = listOf(
+                    DebugEvent("10:00:00.101", "Connexion GATT vers Judo3 (AA:BB:CC:DD:EE:FF)"),
+                    DebugEvent("10:00:00.522", "Découverte services GATT tentative 1 (mtu)"),
+                    DebugEvent("10:00:00.890", "Première trame reçue via notify : 3,981,36.7"),
+                ),
             ),
             onRequestPermissions = {},
             onEnableBluetooth = {},
